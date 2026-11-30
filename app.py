@@ -1,19 +1,15 @@
-"""Weather Bricks — National Weather Service variant.
+"""Weather Bricks — observability lab solution.
 
-Pulls current observations from api.weather.gov.
-No API key required; NWS only asks for a User-Agent identifying the app so
-they can contact you about API issues.
-
-Weather data is fetched in three hops, each cached:
-  1. /points/{lat},{lon} → URL of the observation-stations list for that grid.
-  2. observation-stations list → identifier of the nearest station.
-  3. /stations/{id}/observations/latest → current observation.
-
-NWS observations are reported in metric units (°C, km/h, Pa). We convert to
-imperial here. Individual fields can be null when a station hasn't reported that
-quantity in its most recent cycle.
+Instrumented version of app.py. Same code, with logging statements added at
+the decision points where production signal matters: request boundaries,
+cache hits/misses, the geocoder, the multi-station retry, and every error
+path. Levels follow the usual convention: INFO for normal operation,
+WARNING for client errors or recoverable upstream issues, ERROR for
+service-level failures.
 """
+import logging
 import os
+import sys
 from typing import Any, Optional
 
 import geonamescache
@@ -24,26 +20,34 @@ from flask import Flask, jsonify, render_template, request
 
 APP_NAME = os.environ.get("DATABRICKS_APP_NAME", "weather-app")
 NWS_API_BASE = "https://api.weather.gov"
-# NWS requires a User-Agent identifying the application. Format guidance from
-# weather.gov: "AppName (contact-url-or-email)". Override via env var in app.yaml
-# so each deployment identifies itself.
 NWS_USER_AGENT = os.environ.get(
     "NWS_USER_AGENT",
     f"{APP_NAME} (https://www.databricks.com)",
 )
 REQUEST_TIMEOUT = 5
-OBSERVATION_TTL_SECONDS = 300        # observations refresh ~hourly; 5 min is conservative
-STATION_TTL_SECONDS = 24 * 60 * 60   # station mapping for a grid is effectively static
+OBSERVATION_TTL_SECONDS = 300
+STATION_TTL_SECONDS = 24 * 60 * 60
 CACHE_MAXSIZE = 256
-MAX_STATIONS_TO_TRY = 5              # some stations (RAWS, fire weather) report nulls — skip and retry
+MAX_STATIONS_TO_TRY = 5
 
-# Build name-indexed lookups of US cities for free-text search.
-# geonamescache.get_cities() returns ~28k world cities (population >= 15k).
-# We collapse to US, then index by both primary name and GeoNames' bundled
-# alternate names (which include common forms like "New York", "NYC",
-# "Big Apple" for NYC since its primary name is "New York City"). Primary-
-# name matches win over alternate-name matches so "Manhattan" resolves to
-# Manhattan, KS — not NYC, which lists "Manhattan" as one of its altnames.
+# ---------------------------------------------------------------------------
+# Logger setup — single stdout handler with timestamp / level / message format.
+# propagate=False keeps our records out of the root logger to avoid duplicates
+# when something else (gunicorn, Flask's default handler) also writes to stdout.
+# ---------------------------------------------------------------------------
+logger = logging.getLogger(APP_NAME)
+logger.setLevel(logging.INFO)
+logger.propagate = False
+
+if not logger.handlers:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(
+        logging.Formatter("[%(asctime)s] [%(name)s] [%(levelname)s] %(message)s")
+    )
+    logger.addHandler(handler)
+
+# Build name and altname indexes for offline US-city geocoding.
 _gc = geonamescache.GeonamesCache()
 _US_CITIES_BY_NAME: dict[str, list[dict[str, Any]]] = {}
 _US_CITIES_BY_ALTNAME: dict[str, list[dict[str, Any]]] = {}
@@ -57,7 +61,6 @@ for _city in _gc.get_cities().values():
 stations_cache:    TTLCache = TTLCache(maxsize=CACHE_MAXSIZE, ttl=STATION_TTL_SECONDS)
 observation_cache: TTLCache = TTLCache(maxsize=CACHE_MAXSIZE, ttl=OBSERVATION_TTL_SECONDS)
 
-# Single shared session so the User-Agent header is sent on every call.
 session = requests.Session()
 session.headers.update({
     "User-Agent": NWS_USER_AGENT,
@@ -66,10 +69,14 @@ session.headers.update({
 
 app = Flask(__name__)
 
+logger.info(
+    "weather app initialized us_cities=%d observation_ttl_seconds=%s station_ttl_seconds=%s max_stations=%d",
+    len(_US_CITIES_BY_NAME),
+    OBSERVATION_TTL_SECONDS,
+    STATION_TTL_SECONDS,
+    MAX_STATIONS_TO_TRY,
+)
 
-# ---------------------------------------------------------------------------
-# Unit conversions and helpers
-# ---------------------------------------------------------------------------
 
 def c_to_f(value: Optional[float]) -> Optional[int]:
     return round(value * 9 / 5 + 32) if value is not None else None
@@ -91,48 +98,37 @@ def degrees_to_compass(degrees: Optional[float]) -> Optional[str]:
     return _COMPASS_POINTS[int((degrees + 11.25) % 360 / 22.5)]
 
 
-# ---------------------------------------------------------------------------
-# Geocoding (offline, GeoNames data)
-# ---------------------------------------------------------------------------
-
 def geocode_us_city(query: str) -> dict[str, Any]:
-    """Resolve a free-text city name to lat/lon for a US city.
-
-    Disambiguates duplicate names (Springfield, Portland, etc.) by picking the
-    highest-population match. Raises LookupError if no US city matches.
-    """
     key = query.strip().lower()
-    # Primary name first (so "Manhattan" → Manhattan, KS rather than NYC, which
-    # carries "Manhattan" as one of its alternate names). Fall back to altnames
-    # when no primary match exists ("New York", "NYC", "Big Apple" → NYC).
     matches = _US_CITIES_BY_NAME.get(key) or _US_CITIES_BY_ALTNAME.get(key) or []
     if not matches:
         raise LookupError(
             f"No US city found matching '{query}'. NWS only covers US locations."
         )
     best = max(matches, key=lambda c: c["population"])
-    return {
+    resolved = {
         "name":  best["name"],
         "state": best.get("admin1code", ""),
         "lat":   best["latitude"],
         "lon":   best["longitude"],
     }
+    logger.info(
+        "geocode resolved query=%r -> name=%r state=%s population=%s",
+        query,
+        resolved["name"],
+        resolved["state"],
+        best["population"],
+    )
+    return resolved
 
-
-# ---------------------------------------------------------------------------
-# NWS lookups
-# ---------------------------------------------------------------------------
 
 def get_stations(lat: float, lon: float) -> list[str]:
-    """Resolve lat/lon to an ordered list of nearby NWS station identifiers.
-
-    Two-step NWS lookup: /points/{lat},{lon} → observationStations URL → list
-    of stations sorted by distance from the grid centroid. We return the full
-    ordered list so callers can fall through if the closest station is silent.
-    """
     key = (round(lat, 4), round(lon, 4))
     if key in stations_cache:
+        logger.info("stations cache hit lat=%s lon=%s", key[0], key[1])
         return stations_cache[key]
+
+    logger.info("stations cache miss lat=%s lon=%s", key[0], key[1])
 
     response = session.get(f"{NWS_API_BASE}/points/{lat},{lon}", timeout=REQUEST_TIMEOUT)
     response.raise_for_status()
@@ -145,6 +141,14 @@ def get_stations(lat: float, lon: float) -> list[str]:
         raise ValueError("No observation stations found near this location.")
     station_ids = [f["properties"]["stationIdentifier"] for f in features]
 
+    logger.info(
+        "stations resolved lat=%s lon=%s count=%d first=%s",
+        key[0],
+        key[1],
+        len(station_ids),
+        station_ids[0],
+    )
+
     stations_cache[key] = station_ids
     return station_ids
 
@@ -152,16 +156,14 @@ def get_stations(lat: float, lon: float) -> list[str]:
 def fetch_observation(query: str) -> dict[str, Any]:
     cache_key = query.strip().lower()
     if cache_key in observation_cache:
+        logger.info("observation cache hit query=%r", query)
         return observation_cache[cache_key]
+
+    logger.info("observation cache miss query=%r", query)
 
     city = geocode_us_city(query)
     station_ids = get_stations(city["lat"], city["lon"])
 
-    # Walk the station list until we find one reporting a real temperature.
-    # The closest station is sometimes a RAWS / fire-weather / specialty
-    # station that doesn't push standard METAR-style observations — those
-    # come back with every value set to null. Bail when we find one with
-    # actual data, or after MAX_STATIONS_TO_TRY attempts.
     for station_id in station_ids[:MAX_STATIONS_TO_TRY]:
         try:
             response = session.get(
@@ -169,13 +171,21 @@ def fetch_observation(query: str) -> dict[str, Any]:
                 timeout=REQUEST_TIMEOUT,
             )
             response.raise_for_status()
-        except requests.HTTPError:
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else "unknown"
+            logger.warning(
+                "station fetch error station_id=%s status=%s; trying next",
+                station_id,
+                status,
+            )
             continue
 
         obs = response.json().get("properties", {})
         if (obs.get("temperature") or {}).get("value") is None:
+            logger.info("station silent station_id=%s; trying next", station_id)
             continue
 
+        logger.info("station reporting station_id=%s", station_id)
         shaped = shape_observation_response(city, obs)
         observation_cache[cache_key] = shaped
         return shaped
@@ -186,8 +196,6 @@ def fetch_observation(query: str) -> dict[str, Any]:
 
 
 def shape_observation_response(city: dict[str, Any], obs: dict[str, Any]) -> dict[str, Any]:
-    # Each measurement is a dict like {"value": X, "unitCode": ..., "qualityControl": ...}
-    # Use `or {}` so a null/missing field still dereferences cleanly.
     temp_c        = (obs.get("temperature")       or {}).get("value")
     heat_index_c  = (obs.get("heatIndex")         or {}).get("value")
     wind_chill_c  = (obs.get("windChill")         or {}).get("value")
@@ -195,8 +203,6 @@ def shape_observation_response(city: dict[str, Any], obs: dict[str, Any]) -> dic
     wind_deg      = (obs.get("windDirection")     or {}).get("value")
     humidity      = (obs.get("relativeHumidity")  or {}).get("value")
 
-    # NWS sets heatIndex when hot and windChill when cold (mutually exclusive);
-    # when neither applies, "feels like" is just the actual temperature.
     feels_like_c = heat_index_c if heat_index_c is not None else wind_chill_c
     if feels_like_c is None:
         feels_like_c = temp_c
@@ -221,12 +227,9 @@ def shape_observation_response(city: dict[str, Any], obs: dict[str, Any]) -> dic
     }
 
 
-# ---------------------------------------------------------------------------
-# Routes
-# ---------------------------------------------------------------------------
-
 @app.route("/")
 def index():
+    logger.info("index requested")
     return render_template("index.html")
 
 
@@ -235,19 +238,38 @@ def weather_conditions():
     city = request.args.get("city", "").strip()
 
     if not city:
+        logger.warning("weather lookup rejected: missing city parameter")
         return jsonify({"error": "Query parameter 'city' is required."}), 400
+
+    logger.info("weather lookup requested city=%r", city)
 
     try:
         result = fetch_observation(city)
     except LookupError as exc:
+        logger.warning("geocode failed city=%r error=%r", city, str(exc))
         return jsonify({"error": str(exc)}), 404
     except requests.HTTPError as exc:
-        status = exc.response.status_code if exc.response is not None else "unknown"
-        return jsonify({"error": f"NWS returned HTTP {status} for '{city}'."}), 502
-    except requests.RequestException:
+        status_code = exc.response.status_code if exc.response is not None else "unknown"
+        logger.warning("nws api error city=%r status_code=%s", city, status_code)
+        return jsonify({"error": f"NWS returned HTTP {status_code} for '{city}'."}), 502
+    except requests.RequestException as exc:
+        logger.error("weather service unreachable city=%r error=%r", city, exc)
         return jsonify({"error": "Weather service is unreachable. Please try again."}), 503
     except ValueError as exc:
+        logger.warning("weather lookup failed city=%r error=%r", city, str(exc))
         return jsonify({"error": str(exc)}), 502
+
+    logger.info(
+        "weather lookup succeeded city=%r location=%r temp=%s%s condition=%r humidity=%s wind=%s%s",
+        city,
+        result.get("location"),
+        result.get("temperature"),
+        result.get("temperature_unit"),
+        result.get("condition"),
+        result.get("humidity"),
+        result.get("wind_speed"),
+        result.get("wind_unit"),
+    )
 
     return jsonify(result)
 
